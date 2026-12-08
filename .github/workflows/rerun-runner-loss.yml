@@ -1,0 +1,95 @@
+name: Rerun runner loss
+
+# Reusable. Spot runners are reclaimed mid-job, which fails the job with a runner
+# annotation and no build or test output, and GitHub Actions has no retry of its own
+# for that. Called from a `workflow_run` workflow, this reruns the failed jobs of the
+# completed run when, and only when, every failed job lost its runner, at most twice.
+# The decision is the `rerun-runner-loss` crate of this repository; this file only
+# fetches its input. See the README for the caller.
+
+on:
+  workflow_call:
+    inputs:
+      sweep-job:
+        description: >-
+          Name of a job that fails beside any lost job and so is not a failure on its
+          merits (a gate sweep). Optional.
+        type: string
+        required: false
+        default: ''
+
+# `contents: read` for the checkout of this repository, `actions: write` to list jobs
+# and rerun them, `checks: read` for the annotations. A called workflow can only
+# narrow what the caller grants, so the caller must grant these three.
+permissions:
+  contents: read
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: rerun jobs a lost runner dropped
+    # Attempts 1 and 2 may be rerun; attempt 3 is the last. A fork's run is never
+    # rerun: its code chooses what its jobs print.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.run_attempt < 3
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The decision's source is this repository at the commit the caller pinned, not
+      # the caller's repository.
+      - name: Check out the called workflow's own repository at its own commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: rerun-src
+          persist-credentials: false
+
+      # rustup reads rust-toolchain.toml from the working directory, so both steps run in the checkout.
+      - name: Build the decision
+        working-directory: rerun-src
+        run: |
+          rustup toolchain install
+          cargo build --release --locked --manifest-path rerun-runner-loss/Cargo.toml
+
+      - name: Rerun when only lost runners failed the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          # A branch name can hold URL metacharacters, so it is passed as an
+          # encoded field, never spliced into the URL.
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          # A dispatch on the branch shares no concurrency group with a pull
+          # request run, so only a run of the same event supersedes this one.
+          EVENT: ${{ github.event.workflow_run.event }}
+          SWEEP_JOB: ${{ inputs.sweep-job }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/rerun-src/rerun-runner-loss/target/release/rerun-runner-loss"
+          dir="$RUNNER_TEMP/rerun"
+          mkdir -p "$dir/annotations"
+
+          gh api --paginate --slurp \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            > "$dir/jobs.json"
+          for job in $("$bin" failed "$dir"); do
+            gh api --paginate --slurp "repos/$GH_REPO/check-runs/$job/annotations" \
+              > "$dir/annotations/$job.json"
+          done
+          gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$EVENT" -F per_page=1 > "$dir/newest.json"
+
+          args=()
+          if [ -n "$SWEEP_JOB" ]; then args+=(--sweep-job "$SWEEP_JOB"); fi
+          decision=$("$bin" decide "$dir" "$RUN_ID" "${args[@]}")
+          echo "$decision"
+          if [ "$decision" = rerun ]; then
+            gh run rerun "$RUN_ID" --failed
+          fi
